@@ -17,70 +17,97 @@ if [[ "${credentials_mode}" != "Manual" ]]; then
   exit 1
 fi
 
-base_vcenter=$(yq-go r -j "${CONFIG}" 'platform.vsphere.vcenters[0]')
-if [[ -z "${base_vcenter}" || "${base_vcenter}" == "null" ]]; then
-  echo "platform.vsphere.vcenters[0] is missing"
-  exit 1
-fi
-
-vsphere_url=$(jq -r '.server // empty' <<<"${base_vcenter}")
-if [[ -z "${vsphere_url}" ]]; then
-  echo "platform.vsphere.vcenters[0].server is missing"
+vcenter_count=$(yq-go r -j "${CONFIG}" 'platform.vsphere.vcenters' | jq 'length')
+if [[ -z "${vcenter_count}" || "${vcenter_count}" -eq 0 ]]; then
+  echo "platform.vsphere.vcenters is missing or empty"
   exit 1
 fi
 
 SA_KUBECONFIG=${SA_KUBECONFIG:-/var/run/vault/vsphere-ibmcloud-ci/vsphere-capacity-manager-kubeconfig}
 pool_json=$(mktemp)
-trap 'rm -f "${pool_json}" "${patch:-}"' EXIT
+patch=$(mktemp)
+trap 'rm -f "${pool_json}" "${patch}"' EXIT
 oc get pools.vspherecapacitymanager.splat.io \
   --kubeconfig "${SA_KUBECONFIG}" \
   -n vsphere-infra-helpers -o json >"${pool_json}"
-VCENTER_AUTH_PATH=$(jq -r --arg VCENTER "${vsphere_url}" \
-  'first(.items[] | select(.spec.server == $VCENTER) | .metadata.annotations["ci-auth-path"] // empty)' \
-  <"${pool_json}")
-if [[ -z "${VCENTER_AUTH_PATH}" || ! -f "${VCENTER_AUTH_PATH}" ]]; then
-  echo "vCenter authentication configuration was not found for ${vsphere_url}"
-  exit 1
-fi
 
-declare -a vcenter_usernames
-# shellcheck disable=SC2034
-declare -a vcenter_passwords
-# shellcheck source=/dev/null
-source "${VCENTER_AUTH_PATH}"
+# Processes the whole platform.vsphere.vcenters array, not just index 0: a
+# patch that only carried vcenters[0] would, via "yq-go m -x" (no -a), replace
+# the entire array and silently drop every other vCenter in a multi-vCenter
+# (zones) install-config.
+updated_vcenters="[]"
+for ((i = 0; i < vcenter_count; i++)); do
+  base_vcenter=$(yq-go r -j "${CONFIG}" "platform.vsphere.vcenters[${i}]")
 
-if [[ "${#vcenter_usernames[@]}" -ne 4 || "${#vcenter_passwords[@]}" -ne 4 ]]; then
-  echo "expected exactly four vCenter usernames and passwords"
-  exit 1
-fi
+  vsphere_url=$(jq -r '.server // empty' <<<"${base_vcenter}")
+  if [[ -z "${vsphere_url}" ]]; then
+    echo "platform.vsphere.vcenters[${i}].server is missing"
+    exit 1
+  fi
 
-vcenter=$(jq -n \
-  --arg machine_user "${vcenter_usernames[0]}" \
-  --arg machine_password "${vcenter_passwords[0]}" \
-  --arg storage_user "${vcenter_usernames[1]}" \
-  --arg storage_password "${vcenter_passwords[1]}" \
-  --arg ccm_user "${vcenter_usernames[2]}" \
-  --arg ccm_password "${vcenter_passwords[2]}" \
-  --arg problem_detector_user "${vcenter_usernames[3]}" \
-  --arg problem_detector_password "${vcenter_passwords[3]}" \
-  --argjson base "${base_vcenter}" \
-  '$base
-   | del(.user, .password)
-   | .componentCredentials = {
-       machineManagement: {user: $machine_user, password: $machine_password},
-       storage: {user: $storage_user, password: $storage_password},
-       cloudControllerManager: {user: $ccm_user, password: $ccm_password},
-       vsphereProblemDetector: {user: $problem_detector_user, password: $problem_detector_password}
-     }')
+  VCENTER_AUTH_JSON_PATH=$(jq -r --arg VCENTER "${vsphere_url}" \
+    'first(.items[] | select(.spec.server == $VCENTER) | .metadata.annotations["ci-auth-path-json"] // empty)' \
+    <"${pool_json}")
+  if [[ -z "${VCENTER_AUTH_JSON_PATH}" || ! -f "${VCENTER_AUTH_JSON_PATH}" ]]; then
+    echo "vCenter authentication configuration was not found for ${vsphere_url}"
+    exit 1
+  fi
 
-patch=$(mktemp)
-trap 'rm -f "${patch}"' EXIT
-jq -n --argjson vcenter "${vcenter}" \
-  '{platform: {vsphere: {credentialType: "component-scoped", vcenters: [$vcenter]}}}' >"${patch}"
-# The merge keeps existing fields when a patch omits them, so remove global
-# credentials before applying the component-scoped vCenter configuration.
-yq-go d -i "${CONFIG}" 'platform.vsphere.vcenters[0].user'
-yq-go d -i "${CONFIG}" 'platform.vsphere.vcenters[0].password'
+  component_credentials=$(jq -r --arg VCENTER "${vsphere_url}" \
+    '.vcenters[$VCENTER].componentCredentials // empty' \
+    "${VCENTER_AUTH_JSON_PATH}")
+  if [[ -z "${component_credentials}" || "${component_credentials}" == "null" ]]; then
+    echo "componentCredentials for ${vsphere_url} were not found in ${VCENTER_AUTH_JSON_PATH}"
+    exit 1
+  fi
+
+  for role in machineManagement machineConfigOperator storage cloudControllerManager vsphereProblemDetector; do
+    user=$(jq -r --arg ROLE "${role}" '.[$ROLE].user // empty' <<<"${component_credentials}")
+    password=$(jq -r --arg ROLE "${role}" '.[$ROLE].password // empty' <<<"${component_credentials}")
+    if [[ -z "${user}" || -z "${password}" ]]; then
+      echo "componentCredentials.${role} is missing a user or password for ${vsphere_url}"
+      exit 1
+    fi
+  done
+
+  # installer is optional, but a partial entry is rejected rather than silently dropped.
+  installer_user=$(jq -r '.installer.user // empty' <<<"${component_credentials}")
+  installer_password=$(jq -r '.installer.password // empty' <<<"${component_credentials}")
+  if [[ -n "${installer_user}" || -n "${installer_password}" ]] && [[ -z "${installer_user}" || -z "${installer_password}" ]]; then
+    echo "componentCredentials.installer is missing a user or password for ${vsphere_url}"
+    exit 1
+  fi
+
+  vcenter=$(jq -n \
+    --argjson base "${base_vcenter}" \
+    --argjson component_credentials "${component_credentials}" \
+    '$base
+     | del(.user, .password)
+     | .componentCredentials = (
+         {
+           machineManagement: $component_credentials.machineManagement,
+           machineConfigOperator: $component_credentials.machineConfigOperator,
+           storage: $component_credentials.storage,
+           cloudControllerManager: $component_credentials.cloudControllerManager,
+           vsphereProblemDetector: $component_credentials.vsphereProblemDetector
+         }
+         + (if $component_credentials.installer then {installer: $component_credentials.installer} else {} end)
+       )')
+
+  updated_vcenters=$(jq -c --argjson vcenter "${vcenter}" '. + [$vcenter]' <<<"${updated_vcenters}")
+  echo "Resolved component-scoped credentials for ${vsphere_url}"
+done
+
+jq -n --argjson vcenters "${updated_vcenters}" \
+  '{platform: {vsphere: {credentialType: "component-scoped", vcenters: $vcenters}}}' >"${patch}"
+# Delete the global credentials from every existing entry first: the patch
+# above already carries the full, updated vcenters array, but doing this
+# removes any ambiguity about whether the merge replaces the array wholesale
+# or merges it index-by-index.
+for ((i = 0; i < vcenter_count; i++)); do
+  yq-go d -i "${CONFIG}" "platform.vsphere.vcenters[${i}].user"
+  yq-go d -i "${CONFIG}" "platform.vsphere.vcenters[${i}].password"
+done
 yq-go m -x -i "${CONFIG}" "${patch}"
 
-echo "Configured four vCenter accounts for Manual credentials mode"
+echo "Configured component-scoped vCenter accounts for Manual credentials mode across ${vcenter_count} vCenter(s)"
